@@ -1,5 +1,643 @@
 ---
-title: "Mini-Project Placeholder"
+title: "Mini-Project #02: Green Transit Alliance Awards"
+author: "Nevena Kolarevic"
+format:
+  html:
+    code-fold: true
+    code-summary: "Show the code"
 ---
 
-This is a placeholder for STA9750 Mini-Project 2. Check back soon for more!
+## Introduction
+
+The GTA (Green Transit Alliance) is giving out their annual awards to recognize public agencies in the U.S. that are doing the best job of transporting people while producing the least amount of carbon. Public transit is generally considered a "green" option, but not all transit is equally green. A diesel bus in a coal-heavy state and an electric train powered by hydro are two very different things. In this report, I will combine and use three public data sources: the U.S. Energy Information Administration's (EIA) State Electricity Profiles, which show us how clean each state's electricity is, and two tables from the National Transit Database (NTD), one table showing how much fuel and electricity each agency used, and second table showing how many trips and miles it provided. I will first explore each dataset, followed by estimation of CO2 emissions of each agency, and I will finish with a press release announcing two awards: the Greenest Transit Agency, and the "Dirtiest Ride."
+
+## Data Acquisition
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+library(tidyverse)
+library(stringr)
+library(httr2)
+library(rvest)
+library(readxl)
+library(fs)
+library(gt)
+library(scales)
+```
+
+### State Electricity Profiles (EIA)
+
+```{r}
+#| label: eia-sep
+#| message: false
+#| warning: false
+get_eia_sep <- function(state, abbr){
+    library(tidyverse)
+    library(stringr)
+    library(httr2)
+    library(rvest)
+    library(fs)
+  
+    state_formatted <- str_to_lower(state) |> str_replace_all("\\s", "")
+    
+    dir_name <- fs::path("data", "mp02")
+    file_name <- fs::path(dir_name, state_formatted)
+    
+    fs::dir_create(dir_name, recurse=TRUE)
+    
+    if(!fs::file_exists(file_name)){
+        BASE_URL <- "https://www.eia.gov"
+        RESPONSE <- request(BASE_URL) |> 
+          req_url_path("electricity", 
+                       "state", 
+                       state_formatted) |>
+          req_headers(
+            `User-Agent` = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0"
+            ) |>   
+          req_retry(
+                max_tries = 4, 
+          ) |>
+          req_perform(file_name)
+    
+        resp_check_status(RESPONSE)
+    }
+    
+    TABLE <- read_html(file_name) |> 
+        html_element("table") |> 
+        html_table() |>
+        mutate(Item = str_to_lower(Item))
+    
+    if("U.S. rank" %in% colnames(TABLE)){
+        TABLE <- TABLE |> rename(Rank = `U.S. rank`)
+    }
+    
+    CO2_MWh <- TABLE |> 
+        filter(Item == "carbon dioxide (lbs/mwh)") |>
+        pull(Value) |> 
+        str_replace_all(",", "") |>
+        as.numeric()
+    
+    PRIMARY <- TABLE |> 
+        filter(Item == "primary energy source") |> 
+        pull(Rank)
+    
+    RATE <- TABLE |>
+        filter(Item == "average retail price (cents/kwh)") |>
+        pull(Value) |>
+        as.numeric()
+    
+    GENERATION_MWh <- TABLE |>
+        filter(Item == "net generation (megawatthours)") |>
+        pull(Value) |>
+        str_replace_all(",", "") |>
+        as.numeric()
+    
+    data.frame(CO2_MWh               = CO2_MWh, 
+               primary_source        = PRIMARY,
+               electricity_price_MWh = RATE * 10, # / 100 cents to dollars &
+               # * 1000 kWh to MWH 
+               generation_MWh        = GENERATION_MWh, 
+               state                 = state, 
+               abbreviation          = abbr
+    )
+}
+
+EIA_SEP_REPORT <- map2(state.name, state.abb, get_eia_sep) |> list_rbind()
+```
+
+### Transit Energy Use (NTD)
+
+```{r}
+#| label: ntd-energy
+#| message: false
+#| warning: false
+load_ntd_energy <- function(){
+  library(readxl)
+  library(httr2)
+  library(tidyverse)
+  library(fs)
+  
+  # Create 'data/mp02' directory if not already present
+  DATA_DIR <- fs::path("data", "mp02")
+  fs::dir_create(DATA_DIR, recurse=TRUE)
+
+  NTD_ENERGY_FILE <- fs::path(DATA_DIR, "2025_ntd_energy.xlsx")
+
+  if(!fs::file_exists(NTD_ENERGY_FILE)){
+    library(httr2)
+  
+    request("https://www.transit.dot.gov/") |>
+      req_url_path("sites",
+                   "fta.dot.gov",
+                   "files",
+                   "2026-09",
+                   "2025 Energy Consumption_260806.xlsx") |> 
+      req_headers(
+        `User-Agent` = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0") |> 
+      req_perform(NTD_ENERGY_FILE)
+  }
+  
+  if(file.info(NTD_ENERGY_FILE)$size < 1e4){
+        cat("I was unable to download the NTD Energy File. Please try again.\n")
+        stop("Download failed. Please delete the corrupted file by running `unlink('data/mp02/2025_ntd_energy.xlsx')` and try again.")
+    }
+
+  to_numeric_fill_0 <- function(x){
+    x <- if_else(x == "-", NA, x)
+    replace_na(as.numeric(x), 0)
+  }
+
+  read_excel(NTD_ENERGY_FILE) |> 
+    select(-c(`Reporter Type`, 
+              `Reporting Module`, 
+              `Gallons of Other Fuel`, 
+              `Other Fuel Description`)) |>
+    mutate(across(-c(`Agency Name`, 
+                     `Mode`,
+                     `TOS`), 
+                  to_numeric_fill_0)) |>
+    group_by(`NTD ID`, `Mode`, `Agency Name`) |>
+    summarize(across(where(is.numeric), sum), 
+              .groups = "keep") |>
+    mutate(ENERGY = sum(c_across(c(where(is.numeric))))) |>
+    filter(ENERGY > 0) |>
+    select(-ENERGY) |>
+    ungroup()
+}
+
+NTD_ENERGY <- load_ntd_energy()
+```
+
+### Transit Service Provided (NTD)
+
+```{r}
+#| label: ntd-service
+#| message: false
+#| warning: false
+load_ntd_service <- function(){
+  library(httr2)
+  library(tidyverse)
+  library(fs)
+  
+  # Create 'data/mp02' directory if not already present
+  DATA_DIR <- fs::path("data", "mp02")
+  fs::dir_create(DATA_DIR, recurse=TRUE)
+
+  NTD_SERVICE_FILE <- fs::path(DATA_DIR, "2025_ntd_service.csv")
+
+  if(!fs::file_exists(NTD_SERVICE_FILE)){
+    library(httr2)
+  
+    request("https://data.transportation.gov/resource/4fir-qbim.csv") |>
+      req_url_query(`$query`=paste(
+        "SELECT  `_5_digit_ntd_id` AS `NTD_ID`", 
+        "`max_agency` AS `AGENCY`",
+        "`max_reporter_type` AS `reporter_type`",
+        "`max_organization_type` AS `organization_type`",
+        "`max_city` AS `city`",
+        "`max_state` AS `state`",
+        "`mode`",
+        "`type_of_service`",
+        "`max_primary_uza_code` as `uza_code`",
+        "`max_primary_uza_name` as `uza_name`",
+        "`max_primary_uza_area_sq_miles` as `uza_sq_miles`",
+        "`max_primary_uza_population` as `uza_population`",
+        "`max_service_area_sq_miles` as `service_area_sq_miles`",
+        "`max_service_area_population` as `service_area_population`",
+        "`questionable_record` as `flagged_likely_inaccurate`",
+        "`sum_unlinked_passenger_trips_upt` as `total_upt`",
+        "`sum_passenger_miles` WHERE caseless_one_of(`report_year`, '2025') limit 50000", 
+        sep=",")) |>
+      req_headers(
+        `User-Agent` = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:149.0) Gecko/20100101 Firefox/149.0") |> 
+      req_perform(NTD_SERVICE_FILE)
+  }
+  
+  if(file.info(NTD_SERVICE_FILE)$size < 1e4){
+        cat("I was unable to download the NTD Service File. Please try again.\n")
+        stop("Download failed. Please delete the corrupted file by running `unlink('data/mp02/2025_ntd_service.xlsx')` and try again.")
+    }
+
+  read_csv(NTD_SERVICE_FILE) |>
+    mutate(flagged_likely_inaccurate = !is.na(flagged_likely_inaccurate))
+}
+
+NTD_SERVICE <- load_ntd_service()
+```
+
+### Adding Other Fuel (Renewable Diesel)
+
+```{r}
+#| label: ntd-other-fuel
+#| message: false
+#| warning: false
+# load_ntd_energy() drops "Gallons of Other Fuel", but several agencies
+# (e.g. TriMet) report their renewable diesel there, so add it back
+OTHER_FUEL <- read_excel(fs::path("data", "mp02", "2025_ntd_energy.xlsx")) |>
+  select(`NTD ID`, `Agency Name`, `Mode`, `Gallons of Other Fuel`) |>
+  mutate(`NTD ID` = as.numeric(`NTD ID`),
+         `Gallons of Other Fuel` = if_else(`Gallons of Other Fuel` == "-",
+                                           NA, `Gallons of Other Fuel`),
+         `Gallons of Other Fuel` = replace_na(as.numeric(`Gallons of Other Fuel`), 0)) |>
+  group_by(`NTD ID`, `Agency Name`, `Mode`) |>
+  summarize(`Gallons of Other Fuel` = sum(`Gallons of Other Fuel`),
+            .groups = "drop") |>
+  filter(`Gallons of Other Fuel` > 0)
+
+# Full join: some modes (e.g. BART's eBART trains) use ONLY other fuel, so
+# the loader dropped them; this adds them back with 0 for every other fuel
+NTD_ENERGY <- NTD_ENERGY |>
+  full_join(OTHER_FUEL, join_by(`NTD ID`, `Agency Name`, `Mode`)) |>
+  mutate(across(where(is.numeric), \(x) replace_na(x, 0)))
+```
+
+The EIA table has one row for each state and includes information on their average electricity price, pounds of CO2 per MWh, and main energy source. The NTD energy table shows how much of fuel and electricity each agency uses for each type of transit, and the NTD service table shows the number of trips and passenger miles for each agency and mode, together with the agency's state. While going through the energy data, I noticed that the provided code drops the "Other Fuel" column, so I added a separate step to read it back in without changing the original code. This actually turned out to matter a lot: about 10 million gallons, almost all of it renewable diesel, were reported there, and without it agencies like TriMet in Portland looked like they barely used any fuel at all.  
+
+## Data Cleaning: Recoding Transit Modes
+
+The Mode column tells us what type of transit service each agency operates, but it uses two letter NTD codes like "MB" and "HR", which most people wouldn't understand. I replaced each code with the full name from the NTD glossary (for example, "MB" is Bus, and "HR" is Heavy Rail). I used the same function for both tables, so that names can match perfectly when I join them. 
+
+```{r}
+#| label: recode-modes
+# One function so both tables get exactly the same names
+recode_mode <- function(x){
+  recode_values(x,
+    "MB" ~ "Bus",
+    "DR" ~ "Demand Response",
+    "CB" ~ "Commuter Bus",
+    "VP" ~ "Vanpool",
+    "FB" ~ "Ferryboat",
+    "CR" ~ "Commuter Rail",
+    "SR" ~ "Streetcar Rail",
+    "LR" ~ "Light Rail",
+    "RB" ~ "Bus Rapid Transit",
+    "HR" ~ "Heavy Rail",
+    "YR" ~ "Hybrid Rail",
+    "MG" ~ "Monorail/Automated Guideway",
+    "TB" ~ "Trolleybus",
+    "IP" ~ "Inclined Plane",
+    "TR" ~ "Aerial Tramway",
+    "AR" ~ "Alaska Railroad",
+    "CC" ~ "Cable Car",
+    default = "Unknown")
+}
+
+# Task 2: the unique mode codes in each table
+NTD_ENERGY  |> distinct(Mode)
+NTD_SERVICE |> distinct(mode)
+
+NTD_ENERGY  <- NTD_ENERGY  |> mutate(Mode = recode_mode(Mode))
+NTD_SERVICE <- NTD_SERVICE |> mutate(mode = recode_mode(mode))
+```
+
+## Exploring the Data
+
+### State Electricity
+
+```{r}
+#| label: q1-expensive-states
+EIA_SEP_REPORT |>
+  slice_max(electricity_price_MWh, n = 5) |>
+  ggplot(aes(x = state, y = electricity_price_MWh)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  scale_y_continuous(labels = label_dollar()) +
+  labs(title = "The 5 States with the Most Expensive Electricity",
+       x = NULL,
+       y = "Average retail price per MWh",
+       caption = "Source: EIA State Electricity Profiles") +
+  theme_minimal(base_size = 14)
+```
+
+Hawaii is by far the number one on the list with the most expensive electricity, at about $380 per MWh, which makes sense since the state imports most of the oil it uses for power. The other four states, California, Connecticut, Rhode Island and Massachusetts, are all between $240 and $270, and that is still well above the rest of the states in the country. 
+
+```{r}
+#| label: q2-dirtiest-states
+EIA_SEP_REPORT |>
+  slice_max(CO2_MWh, n = 5) |>
+  select(state, primary_source, CO2_MWh) |>
+  gt() |>
+  cols_label(state = "State",
+             primary_source = "Main Energy Source",
+             CO2_MWh = "Pounds of CO2 per MWh") |>
+  fmt_number(columns = CO2_MWh, decimals = 0) |>
+  tab_header(title = "The 5 States with the Dirtiest Electricity") |>
+  tab_source_note("Source: EIA State Electricity Profiles")
+```
+
+From the entire list, four out of five dirtiest states rely mostly on coal. West Virginia is at the top at about 1,900 pounds of CO2 per MWh. We can see Hawaii shows up again on this list, mostly because it relies on petroleum, so it has both the most expensive and one of the dirtiest grids (not a great combination).
+
+```{r}
+#| label: q3-us-average
+us_avg_co2 <- EIA_SEP_REPORT |>
+  summarize(avg = sum(CO2_MWh * generation_MWh) / sum(generation_MWh)) |>
+  pull(avg)
+```
+
+Across the U.S., producing one MWh of electricity releases about `r comma(us_avg_co2)` pounds of CO2. I calculated this by weighting each state based on how much electricity they produce, so big states like Texas have a bigger impact compared to smaller states like Vermont. 
+
+```{r}
+#| label: q4-ny-vs-tx
+co2_tx <- EIA_SEP_REPORT |> filter(abbreviation == "TX") |> pull(CO2_MWh)
+co2_ny <- EIA_SEP_REPORT |> filter(abbreviation == "NY") |> pull(CO2_MWh)
+ny_vs_tx <- co2_tx / co2_ny
+```
+
+The data shows that New York's electricity is about `r round(ny_vs_tx, 1)` times cleaner than Texas's. Texas produces about 823 pounds of CO2 per MWh, compared with 537 for New York.
+
+### Transit Agencies
+
+```{r}
+#| label: q5-top-fuel
+NTD_ENERGY |>
+  group_by(`Agency Name`) |>
+  summarize(across(starts_with("Gallons"), sum)) |>
+  rowwise() |>
+  mutate(total_gallons = sum(c_across(starts_with("Gallons")))) |>
+  ungroup() |>
+  slice_max(total_gallons, n = 5) |>
+  select(`Agency Name`, total_gallons,
+         `Gallons of Diesel Fuel`, `Gallons of Gasoline`,
+         `Gallons of Compressed Natural Gas`, `Gallons of Bio-Diesel`) |>
+  gt() |>
+  cols_label(`Agency Name` = "Agency",
+             total_gallons = "Total Gallons",
+             `Gallons of Diesel Fuel` = "Diesel",
+             `Gallons of Gasoline` = "Gasoline",
+             `Gallons of Compressed Natural Gas` = "Natural Gas",
+             `Gallons of Bio-Diesel` = "Biodiesel") |>
+  fmt_number(columns = -`Agency Name`, decimals = 0) |>
+  tab_header(title = "The 5 Transit Agencies That Burn the Most Fuel") |>
+  tab_source_note("Source: National Transit Database 2025")
+```
+
+NJ Transit and MTA New York transit are the biggest fuel users, with each one using over 40 million gallons a year, and most of that fuel is diesel. Beside them, I found LA Metro interesting because almost all of its 31 million gallons comes from compressed natural gas (CNG). As we can see, not every big agency runs on the same fuel.
+
+```{r}
+#| label: q6-top-trips
+NTD_SERVICE |>
+  group_by(AGENCY) |>
+  summarize(trips = sum(total_upt, na.rm = TRUE)) |>
+  slice_max(trips, n = 5) |>
+  ggplot(aes(x = AGENCY, y = trips)) +
+  geom_col(fill = "darkgreen") +
+  coord_flip() +
+  scale_y_continuous(labels = comma) +
+  labs(title = "The 5 Busiest Transit Agencies in the US",
+       x = NULL, y = "Trips per year",
+       caption = "Source: National Transit Database 2025") +
+  theme_minimal(base_size = 14)
+```
+
+MTA New York City is in a league of its own, with about 3 billion trips a year (I should know since I'm personally responsible for at least a few of those millions, going back and forth to the city). That is roughly nine times more than the Chicago Transit Authority, which comes in second. The rest of the top five agencies (LA Metro, Washington Metro, and Boston's MBTA) are all pretty close to each other, at around 270-340 million trips per year.  
+
+```{r}
+#| label: q7-mta-trip
+mta_trip_length <- NTD_SERVICE |>
+  filter(AGENCY == "MTA New York City Transit") |>
+  summarize(avg = sum(sum_passenger_miles) / sum(total_upt)) |>
+  pull(avg)
+```
+
+The average trip on MTA New York City Transit is only about `r round(mta_trip_length, 1)` miles, which makes sense since most people use the subway and buses for short rides within the city (and sometimes even a few subway stops feel like a whole trip to us). 
+
+```{r}
+#| label: q8-missing-states
+missing_states <- state.name[!(state.abb %in% NTD_SERVICE$state)]
+n_missing <- length(missing_states)
+```
+
+All 50 states have at least one agency reporting to NTD, so `r n_missing` states are missing from the data. The dataset also includes Washington, D.C. and Puerto Rico, which are not part of R's list of states.  
+
+## Calculating Emissions
+
+### Combining the Data
+
+To calculate emissions, I first needed to bring all three datasets into one place. The service table sometimes had multiple rows for the same agency and mode (usually because an agency reported different types of service), so I added those rows up first to get one row per agency and mode. This was important because if I hadn't done that, the join would have repeated the fuel numbers and counted them twice. After that, I joined the energy and service tables on NTD ID and mode, and added each state's CO2 per MWh from EIA table. One thing I had to fix is that the NTD ID was stored as a number in one table, and as a text in another, so I converted both to numbers. Only 11 rows got dropped, all of them from agencies in Washington, D.C. and Puerto Rico, because the EIA table only covers the 50 states. 
+
+```{r}
+#| label: join-tables
+# 1. Make the service table one row per agency + mode
+#    NTD_ENERGY stores the ID as a number (1), the service file as text ("00001"),
+#    so convert it to a number before joining
+SERVICE_AGG <- NTD_SERVICE |>
+  mutate(NTD_ID = as.numeric(NTD_ID)) |>
+  group_by(NTD_ID, AGENCY, state, mode) |>
+  summarize(upt   = sum(total_upt, na.rm = TRUE),
+            miles = sum(sum_passenger_miles, na.rm = TRUE),
+            .groups = "drop")
+
+# 2. Join energy + service, then add the state's electricity CO2
+EMISSIONS <- NTD_ENERGY |>
+  inner_join(SERVICE_AGG,
+             join_by(`NTD ID` == NTD_ID, Mode == mode)) |>
+  inner_join(EIA_SEP_REPORT |> select(abbreviation, CO2_MWh),
+             join_by(state == abbreviation))
+```
+
+### Emissions per Agency and Mode
+
+To calculate the emissions, I multiplied the gallons of each fuel by how many pounds of CO2 it releases, using the EIA's "Carbon Dioxide Emissions Coefficients" table (for example, one gallon of diesel produces 22.45 pounds of CO2). For electricity, I converted kilowatt-hours to MWh and multiplied that by the CO2 per MWh of the state where the agency operates.
+I had to make a few assumptions. First, the EIA lists natural gas per thousand cubic feet, not per gallon, so I converted CNG and LNG gallons using a standard gallon equivalent. Second, the EIA also doesn't list biodiesel or renewable diesel, so I counted both at the diesel rate. Some people would call them carbon neutral, but I didn't want an agency to win just because it switched fuels on paper while their buses still burn about the same amount. 
+```{r}
+#| label: emission-factors
+# Pounds of CO2 per gallon, from the EIA "Carbon Dioxide Emissions Coefficients" table
+# https://www.eia.gov/environment/emissions/co2_vol_mass.php
+CO2_DIESEL   <- 22.45   # Diesel and home heating fuel
+CO2_GASOLINE <- 18.73   # Finished motor gasoline
+CO2_LPG      <- 12.68   # Propane (NTD: Liquified Petroleum Gas)
+CO2_KEROSENE <- 21.78   # Kerosene
+CO2_BUNKER   <- 24.78   # Residual fuel oil (bunker fuel)
+# Natural gas: EIA gives 120.85 lbs per thousand cubic feet.
+# Assumption: CNG gallons are gasoline-gallon equivalents (~126.67 cubic feet each)
+# and LNG is ~82.6 cubic feet of gas per gallon.
+CO2_CNG      <- 120.85 * 126.67 / 1000
+CO2_LNG      <- 120.85 * 82.6 / 1000
+# Biodiesel and "Other Fuel" (almost all renewable diesel, e.g. R99) are not in
+# the EIA table; count both at the diesel rate since they burn like diesel
+CO2_BIO      <- CO2_DIESEL
+CO2_OTHER    <- CO2_DIESEL
+```
+
+```{r}
+#| label: calc-emissions
+EMISSIONS <- EMISSIONS |>
+  mutate(
+    fuel_lbs = `Gallons of Diesel Fuel`              * CO2_DIESEL +
+               `Gallons of Gasoline`                 * CO2_GASOLINE +
+               `Gallons of Liquified Petroleum Gas`  * CO2_LPG +
+               `Gallons of Kerosene`                 * CO2_KEROSENE +
+               `Gallons of Bunker Fuel`              * CO2_BUNKER +
+               `Gallons of Compressed Natural Gas`   * CO2_CNG +
+               `Gallons of Liquified Nat Gas`        * CO2_LNG +
+               `Gallons of Bio-Diesel`               * CO2_BIO +
+               `Gallons of Other Fuel`               * CO2_OTHER,
+    elec_lbs = (`Kilowatt hours of Electric Battery` +
+                `Kilowatt hours of Electric Propulsion`) / 1000 * CO2_MWh,
+    total_lbs = fuel_lbs + elec_lbs
+  )
+```
+
+### Comparing Agencies Fairly
+
+Comparing total emissions alone would not be very fair, since the largest agencies would always look the worst just because they carry so many people. So I decided to divide the emissions by trips and by passenger miles. I focused mostly on passenger miles, because a 14-mile ride on BART and a 1-mile bus ride are really not the same thing, and per trip would be a disadvantage for agencies that carry people longer distance. I also removed agencies with fewer than 100,000 trips a year, since very small ones can give strange numbers, and that left 480 out of 517 agencies. Finally, I split them into Small (under 1 million trips), Medium (1 to 20 million), and Large (over 20 million) so that small town agencies don't have to compete with New York. 
+
+```{r}
+#| label: agency-emissions
+AGENCY_EMISSIONS <- EMISSIONS |>
+  group_by(`NTD ID`, `Agency Name`, state) |>
+  summarize(total_lbs = sum(total_lbs),
+            elec_lbs  = sum(elec_lbs),
+            upt       = sum(upt),
+            miles     = sum(miles),
+            .groups = "drop") |>
+  filter(upt >= 100000, miles > 0) |>
+  mutate(
+    lbs_per_trip   = total_lbs / upt,
+    lbs_per_mile   = total_lbs / miles,
+    electric_share = elec_lbs / total_lbs,
+    size = case_when(
+      upt < 1e6 ~ "Small",
+      upt < 2e7 ~ "Medium",
+      TRUE      ~ "Large"
+    )
+  )
+```
+
+### Award Winners
+
+```{r}
+#| label: award-winners
+greenest <- AGENCY_EMISSIONS |>
+  group_by(size) |>
+  slice_min(lbs_per_mile, n = 1) |>
+  ungroup()
+
+dirtiest <- AGENCY_EMISSIONS |>
+  filter(size == "Large") |>
+  slice_max(lbs_per_mile, n = 1)
+
+# Reference value: the typical (median) large agency
+median_per_mile <- AGENCY_EMISSIONS |>
+  filter(size == "Large") |>
+  pull(lbs_per_mile) |>
+  quantile(0.5)
+
+win_large      <- greenest |> filter(size == "Large")
+win_large_name <- win_large$`Agency Name`
+win_large_rate <- win_large$lbs_per_mile
+win_large_x    <- median_per_mile / win_large_rate
+
+dirty_name <- dirtiest$`Agency Name`
+dirty_rate <- dirtiest$lbs_per_mile
+dirty_x    <- dirty_rate / median_per_mile
+```
+
+Which agency comes out on top depends on how we measure it. Per trip, MTA New York City Transit is the most efficient large agency at 0.58 pounds of CO2 per trip, because its subway carries a huge number of short rides. Per passenger mile, BART wins at 0.16 pounds, even though each of its trips produces almost four times as much CO2 (2.21 pounds), because its riders travel much farther. The Seattle Monorail is the only agency that wins on both measures, since its trips are about one mile long. Among small agencies the gap is biggest: Milwaukee wins per trip, while Adirondack Trailways has the highest per-trip number of any winner, but still wins per mile.
+
+```{r}
+#| label: most-efficient
+# Task 6: most efficient agency in each size group, on both bases
+bind_rows(
+  AGENCY_EMISSIONS |>
+    group_by(size) |>
+    slice_min(lbs_per_trip, n = 1) |>
+    mutate(basis = "Per trip"),
+  AGENCY_EMISSIONS |>
+    group_by(size) |>
+    slice_min(lbs_per_mile, n = 1) |>
+    mutate(basis = "Per passenger mile")
+) |>
+  ungroup() |>
+  mutate(size = factor(size, levels = c("Large", "Medium", "Small"))) |>
+  arrange(basis, size) |>
+  select(basis, size, `Agency Name`, state, lbs_per_trip, lbs_per_mile) |>
+  gt() |>
+  cols_label(basis = "Measure",
+             size = "Size",
+             `Agency Name` = "Agency",
+             state = "State",
+             lbs_per_trip = "Lbs CO2 per Trip",
+             lbs_per_mile = "Lbs CO2 per Passenger Mile") |>
+  fmt_number(columns = c(lbs_per_trip, lbs_per_mile), decimals = 2) |>
+  tab_header(title = "Lowest-Emission Transit Agency by Size Group",
+             subtitle = "Per unlinked passenger trip and per passenger mile, 2025") |>
+  tab_source_note("Sources: National Transit Database 2025; EIA State Electricity Profiles")
+```
+
+## Press Release
+
+**FOR IMMEDIATE RELEASE**
+
+**BART Rides Off With Top Green Transit Award; Phoenix Left Fuming**
+
+The Green Transit Alliance today announced the winners of its 2025 Green Transit Awards. This award recognizes US transit agencies that move the most people with the least amount of carbon. Using the latest data from the National Transit Database and EIA, we estimated the CO2 emissions of 480 agencies across the whole country and compared them on a fair, per-passenger-mile basis. Some agencies are leading the way, and some still have a long road ahead. 
+
+### Greenest Transit Agency
+
+To measure who is greenest, we added up all CO2 emissions from each agency's fuel and electricity and divided it by the total miles its passengers traveled. Among large agencies, the winner is `r win_large_name` (BART), at just `r round(win_large_rate, 2)` pounds of CO2 per passenger mile. That is about `r round(win_large_x, 1)` times cleaner than the typical large US transit agency. BART's secret is nothing big nor complicated: about 94 percent of their emissions come from electricity, on California's relatively clean grid, and their riders travel long distances, about 14 miles per trip. That spreads their emissions over a lot of miles. 
+
+We also want to recognize the winners in the smaller categories. The Seattle Monorail won among the medium agencies at 0.06 pounds per passenger mile, thanks to Washington's hydro-powered grid. Adirondack Trailways won in the small agency category with 0.15, which proves that a full diesel coach on a long route can still be pretty green. 
+
+```{r}
+#| label: chart-greenest
+#| fig-width: 9
+#| fig-height: 5
+AGENCY_EMISSIONS |>
+  filter(size == "Large") |>
+  slice_min(lbs_per_mile, n = 10) |>
+  mutate(winner = `Agency Name` == win_large_name) |>
+  ggplot(aes(x = `Agency Name`, y = lbs_per_mile, fill = winner)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_brewer(palette = "Greens") +
+  guides(fill = "none") +
+  labs(title = "The Greenest Large Transit Agencies",
+       subtitle = paste0("Pounds of CO2 per passenger mile (typical large agency: ",
+                         round(median_per_mile, 2), ")"),
+       x = NULL, y = "Pounds of CO2 per passenger mile",
+       caption = "Sources: National Transit Database 2025; EIA State Electricity Profiles") +
+  theme_minimal(base_size = 14)
+```
+
+### Dirtiest Ride
+
+Unfortunately, every award show has someone going home empty-handed. Using the same measure, the large category agency with the most CO2 per passenger mile is the `r dirty_name`, at `r round(dirty_rate, 2)` pounds, about `r round(dirty_x, 1)` times the typical large agency. Phoenix runs almost entirely on natural gas and diesel buses, with no electric service of its own, so all of their emissions come from fuel. Its passengers also take shorter trips, under 4 miles on average, so each ride carries more carbon. Phoenix has plenty of sunshine so maybe now is the time to finally put it to work (just a suggestion!). 
+
+```{r}
+#| label: chart-dirtiest
+#| fig-width: 9
+#| fig-height: 5
+AGENCY_EMISSIONS |>
+  filter(size == "Large") |>
+  slice_max(lbs_per_mile, n = 10) |>
+  mutate(worst = `Agency Name` == dirty_name) |>
+  ggplot(aes(x = `Agency Name`, y = lbs_per_mile, fill = worst)) +
+  geom_col() +
+  coord_flip() +
+  scale_fill_brewer(palette = "Reds") +
+  guides(fill = "none") +
+  labs(title = "The Least Green Large Transit Agencies",
+       subtitle = paste0("Pounds of CO2 per passenger mile (typical large agency: ",
+                         round(median_per_mile, 2), ")"),
+       x = NULL, y = "Pounds of CO2 per passenger mile",
+       caption = "Sources: National Transit Database 2025; EIA State Electricity Profiles") +
+  theme_minimal(base_size = 14)
+```
+
+### Conclusion
+
+Despite all the discussion about fuel consumption and how much CO2 emissions public transit produces, it's important to remember that public transportation still stays one of the best ways to reduce emissions rather than have more people rely on cars. However, this data analysis shows that type of energy used matters just as much as how many people an agency serves. The cleanest agencies run electric trains on clean grids and carry people long distances, while the agencies at the bottom depend mostly on fossil-fuel buses. Agencies that want to move up next year should look at electrifying their bus fleets, and working with their states on cleaner power.
+
+**Limitations:** Like every analysis, this one has its limitations. The emission factors are national EIA averages, and I had to assume conversions for natural gas, so the totals are estimates and not exact measurements. Agencies report their own fuel use, and some of those records look questionable - for example, the City of Montgomery reports zero passenger miles for its buses, which NTD also flags itself as likely inaccurate. I also counted biodiesel and renewable diesel the same as regular diesel, which is a conservative choice. Agencies in D.C. and Puerto Rico are not included because the EIA data only covers states. Because of all this, small differences between agencies shouldn't be over read. 
+
+**Sources:** National Transit Database (2025 Energy Consumption and Service data), U.S. Energy Information Administration State Electricity Profiles and Carbon Dioxide Emissions Coefficients.
+
+::: {.callout-note title="AI Usage Statement" collapse="true"}
+
+I used Claude Code to help me write and debug the R code, including fixing the NTD ID type mismatch, and adding back the Other Fuel column.
+
+
+:::
