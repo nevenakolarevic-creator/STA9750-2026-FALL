@@ -33,6 +33,8 @@ div.sourceCode { background: #fffcf6; border-left: 3px solid #d78b52; }
 
 Our team's main question is whether commercial or government launch providers are more reliable. A simple comparison between these two sectors can be quite misleading, because they don't fly the same missions. Commercial providers launch a lot of communications satellites, while government providers fly more Earth science and military missions. My question (SQ1) was: how do commercial and government providers compare on success, partial-failure and complete-failure rates for similar launches, and how do their failures differ in type and severity?
 
+This question matters. Launches cost a lot of money. When a launch fails, you can lose a satellite that took years to build. So companies and governments have to pick which provider to trust with their payload. These days, commercial providers fly more often than ever before. In our data, commercial providers flew 957 launches from 2018 to 2025. Government launches came to 579 over the period. If commercial rockets were less reliable, that shift would be a risk. To answer this fairly, we need to compare launches that are actually similar.
+
 ```{r}
 #| label: setup
 #| code-summary: "Load packages, the team theme and the shared launch file"
@@ -206,6 +208,52 @@ SQ1_DATA |>
   tab_source_note("Source: Launch Library 2 and GCAT (team master file)") |>
   rocket_theme()
 ```
+
+The data is loaded with the team's shared function. The team's shared function first looks for the master file on my computer, then downloads the master file from the team's data repository on GitHub and if neither master file is found the team's shared function rebuilds the master file from the Launch Library 2 API. This way the report can run on another computer without changing any file paths. Before comparing the sectors, I looked at the providers and where the providers launch.
+
+```{r}
+#| label: top-providers
+# Who is behind each sector? Five biggest providers by number of launches
+SQ1_DATA |>
+  count(analysis_sector, provider_name, name = "launches") |>
+  group_by(analysis_sector) |>
+  mutate(share = launches / sum(launches)) |>
+  slice_max(launches, n = 5) |>
+  ungroup() |>
+  gt(groupname_col = "analysis_sector") |>
+  cols_label(provider_name = "Provider",
+             launches = "Launches",
+             share = "Share of Sector") |>
+  fmt_percent(columns = share, decimals = 1) |>
+  tab_header(title = "Five Largest Providers in Each Sector, 2000-2025") |>
+  tab_source_note("Source: Launch Library 2 and GCAT (team master file)") |>
+  rocket_theme()
+```
+
+Both sectors are controlled by a few major companies. SpaceX handles 39.8% of all commercial launches, which is a big share. After that comes Arianespace with 13.0%. Then United Launch Alliance with 10.9%. On the government side, China Aerospace Science and Technology Corporation leads with 42.8% of launches. Next is Roscosmos at 18.3%. This is important because the overall performance of the sector is heavily tied to how these large providers do. Their results shape the numbers more than the sector as a whole.
+
+```{r}
+#| label: orbit-mix
+# Share of each sector's launches that go to each orbit group
+SQ1_DATA |>
+  count(analysis_sector, orbit_group) |>
+  group_by(analysis_sector) |>
+  mutate(share = n / sum(n)) |>
+  ungroup() |>
+  select(-n) |>
+  pivot_wider(names_from = analysis_sector, values_from = share) |>
+  arrange(desc(commercial)) |>
+  gt() |>
+  cols_label(orbit_group = "Orbit Group",
+             commercial = "Commercial",
+             government = "Government") |>
+  fmt_percent(columns = c(commercial, government), decimals = 1) |>
+  tab_header(title = "Share of Each Sector's Launches by Orbit Group, 2000-2025") |>
+  tab_source_note("Source: Launch Library 2 and GCAT (team master file)") |>
+  rocket_theme()
+```
+
+The two sectors send their rockets to different places. Commercial providers fly more to low Earth orbit (46.3% vs. 36.1%) And geostationary orbit (22.2% vs. 17.5%). Almost all suborbital launches are commercial. Government providers fly more to sun-synchronous orbit (17.3% vs. 13.4%). They also have more launches with no orbit listed (18.8% vs. 5.6%). Success rates differ by orbit. So a simple comparison might favor one sector because of where it launches. That is why I compare the sectors using the same orbit mix later in the report.
 
 ## Success Rates for Similar Missions
 
@@ -384,6 +432,64 @@ tibble(measure = c("Gap before matching orbits",
 
 Prior to adjusting for orbit, commercial launches were successful 0.38 percentage points more of the time. After adjusting, the difference is 0.18 points. The 95% bootstrap confidence interval on this difference is (-1.41, 1.84) and includes 0. Based on a permutation test, if there were no real difference, we would see a gap at least this large 85% of the time (p = 0.85). Thus, it is very plausible this difference occurred by chance. Removing SpaceX from the commercial launches increases the difference to -1.98 points, to the government's advantage.
 
+## How Much Does SpaceX Matter?
+
+SpaceX is by far the biggest commercial provider, so I wanted to see how much of it drives the commercial results. The team agreed to repeat every analysis without SpaceX, and in the orbit-matched comparison that changes the gap from +0.18 to -1.98 points. Here I take a closer look at why.
+
+```{r}
+#| label: spacex-groups
+# Split commercial launches into SpaceX and everyone else
+SQ1_DATA |>
+  mutate(group = case_when(provider_id == 121 ~ "SpaceX",
+                           analysis_sector == "commercial" ~ "Other commercial",
+                           TRUE ~ "Government")) |>
+  group_by(group) |>
+  get_rates() |>
+  select(group, launches, success_rate, ci_low, ci_high) |>
+  arrange(desc(success_rate)) |>
+  gt() |>
+  cols_label(group = "Group",
+             launches = "Launches",
+             success_rate = "Success Rate",
+             ci_low = "95% CI Low",
+             ci_high = "95% CI High") |>
+  fmt_percent(columns = c(success_rate, ci_low, ci_high), decimals = 1) |>
+  tab_header(title = "Launch Success Rate for SpaceX, Other Commercial Providers and Government",
+             subtitle = "Wilson 95% confidence intervals") |>
+  tab_source_note("Source: Launch Library 2 and GCAT (team master file)") |>
+  rocket_theme()
+```
+
+SpaceX flew 619 missions and came through 97.6% of the time. That beats both the other commercial providers (93.0%) and the government ones (94.4%). Its range does not cross theirs at all. The other commercial providers actually sit a little under the government number, though their ranges do overlap. Of SpaceX's 15 unsuccessful flights, most were early or test craft: 3 were Falcon 1 flights and 8 were Starship test flights.
+
+```{r}
+#| label: spacex-eras
+# How SpaceX's share of commercial launches changed over time
+SQ1_DATA |>
+  filter(analysis_sector == "commercial") |>
+  mutate(launch_year = year(as.Date(net)),
+         era = case_when(launch_year <= 2009 ~ "2000-09",
+                         launch_year <= 2017 ~ "2010-17",
+                         TRUE ~ "2018-25")) |>
+  group_by(era) |>
+  summarize(launches = n(),
+            spacex_share = mean(provider_id == 121),
+            success_rate = mean(outcome == "success"),
+            success_without_spacex = mean(outcome[provider_id != 121] == "success")) |>
+  gt() |>
+  cols_label(era = "Period",
+             launches = "Commercial Launches",
+             spacex_share = "SpaceX Share",
+             success_rate = "Success Rate (All Commercial)",
+             success_without_spacex = "Success Rate (Without SpaceX)") |>
+  fmt_percent(columns = c(spacex_share, success_rate, success_without_spacex), decimals = 1) |>
+  tab_header(title = "Commercial Launches by Period, With and Without SpaceX") |>
+  tab_source_note("Source: Launch Library 2 and GCAT (team master file)") |>
+  rocket_theme()
+```
+
+SpaceX was a small part of commercial launches in the 2000s, only 1.9 percent. By 2018 to 2025, SpaceX made up 59.2 percent of all commercial launches. That is why the success of commercial launches depends so heavily on SpaceX. From 2018 to 2025, commercial launches succeeded 94.3 percent of the time. If SpaceX is removed, the success rate falls to 88.2 percent. In the two earlier periods, removing SpaceX hardly changes the overall success. In recent years, the other commercial providers, many of them new companies, failed more often and SpaceX's many successful launches made up the difference in the overall success rate.
+
 ## How Bad Are the Failures?
 
 Success rates only show whether a launch worked. Here I assess in more detail launches that were not successful. LL2 divides these into partial and total failures. GCAT assigns each launch a value between 0 and 1, with 0 being a total loss and 1 a complete success, and a failure code to indicate which stage failed and how.
@@ -522,6 +628,15 @@ NON_SUCCESS |>
 ```
 
 Commercial launchers failed 81 times, and government launchers 74. Of these, 83% of commercial failures were complete losses, compared to 69% of government failures. On average, commercial failures had a GCAT score of 0.10, vs. 0.18 for government failures (p=0.052). Once again, not a significant difference. Partial failures represented 16% of commercial launches that didn't succeed, compared to 8% of government launches (p=0.15). Overall, the location and cause of failure were similar for both types of launch. The upper stage was most often at fault (48% of commercial failures and 62% of government failures), and most failures were the result of an engine or propulsion problem (48% and 55%, respectively). There was no difference between the two groups with respect to either of these failure modes (p=0.54 and 0.67). There were 14 launches that LL2 called failures but GCAT called successes, 10 of them government. I used LL2's assessment in these cases.
+
+Severity matters because not every unsuccessful launch costs the same. A total loss means the payload is gone, while a partial failure usually means the satellite reached space but in the wrong orbit, where it can sometimes still be used or moved with its own engine. Because commercial failures were total losses more often (83% vs. 69%), a commercial failure tended to be more severe than a government one, even though the two sectors failed about equally often. With only 81 and 74 unsuccessful launches, though, this difference is not strong enough to say it is real. It is also worth noting that 17% of commercial and 12% of government unsuccessful launches have an unknown cause in GCAT, so the cause comparison is based only on the failures that could be classified.
+
+## Limitations
+
+There are a few limitations that are worth remembering. First, the orbit categories that I use are very wide. A flight to low Earth orbit can carry a tiny satellite or a human crew, so saying that the missions are "similar" is only a rough comparison. Second, eighteen point eight percent of government flights have no orbit listed, while five point six percent of commercial flights lack an orbit. This means the unknown orbit group does not represent the same type of flight in both sectors. Third, each provider gets one fixed sector label, even though some commercial firms such as Arianespace and United Launch Alliance launch government missions and some government firms sell flights to private companies. Fourth, LL2 and GCAT do not always decide the same thing is a failure and some failures have no failure code. As a result, the failure cause and stage statistics are derived from fewer flights. Some groups are also very small, for example the five government suborbital flights, so their rates are not very reliable. Finally, this study is an observation. Even after I match the orbits, I cannot say that being commercial or government makes a rocket more or less reliable, because other factors such as the age of the rocket, experience and budget are all mixed together.
+## How This Fits With the Rest of the Project
+
+My question looked at all 25 years at once, so it can only say that the two sectors are tied overall. The other questions in our project help explain what is behind that tie. Nastassjia's SQ2 shows that the gap changed between periods, and that the government lead in 2018-2025 shrinks from 2.3 to 0.8 points once each new provider's first five launches are left out. That fits with what I found for commercial providers other than SpaceX, whose success rate dropped to 88.2% in 2018-2025, when many new companies started launching. Kelly's SQ3 shows that both sectors start near 80% success on a design's first flight and improve with experience, which helps explain why newer providers pull the average down. Andrew's SQ4 shows that a few rocket configurations account for many of the failures in each sector, and Chris's SQ5 looks at how long each sector takes to succeed again after a failure. Together, these suggest that experience and specific rockets matter more than whether the provider is commercial or government.
 
 ## Conclusion
 
